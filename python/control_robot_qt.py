@@ -998,3 +998,408 @@ class BrazoRobotico(QMainWindow):
         if conectado:
             self.iniciar_grabacion()
         self.enviar("MOVE " + " ".join(f"{a:.4f}" for a in objetivos))
+    def al_cambiar_entrada(self, motor):
+        self.vista_congelada = False
+        self.actualizar_equivalencia(motor)
+        self.actualizar_vista_previa(forzar=True)
+
+    def actualizar_vista_previa(self, forzar=False):
+        if self.vista_congelada and not forzar:
+            return
+        perfiles = []
+        for i, tarjeta in enumerate(self.tarjetas):
+            minima, maxima, acel = (spin.value() for spin in tarjeta.entradas_rampa)
+            destino = redondear_paso(tarjeta.spin_objetivo.value() * PASOS_POR_GRADO[i])
+            pasos = abs(destino - self.posicion_pasos[i])
+            perfiles.append(calcular_perfil(pasos, minima, maxima, acel, PPS_POR_RPM[i]))
+        # Mismo eje de tiempo en ambos motores para ver cuál termina antes.
+        self.xmax_vista = max(max(p["T"] for p in perfiles) * 1.05, 1.0)
+        for tarjeta, perfil in zip(self.tarjetas, perfiles):
+            tarjeta.mostrar_perfil(perfil)
+        pico = max(max(p["rpm_pico"], p["rpm_min"]) for p in perfiles)
+        self.pico_plan = max(pico, 1.0)
+        # Pulsos STEP/DIR estimados con los mismos datos de entrada.
+        for i, perfil in enumerate(perfiles):
+            self.pulsos_t[i] = tiempos_de_pasos(perfil)
+            destino = redondear_paso(self.tarjetas[i].spin_objetivo.value() * PASOS_POR_GRADO[i])
+            self.pulsos_dir[i] = 1 if destino - self.posicion_pasos[i] >= 0 else 0
+        self.pulsos_total = max(max(p["T"] for p in perfiles), 0.1)
+        self.plot_pulsos.setXRange(0, self.pulsos_total * 1.02, padding=0)
+        self.actualizar_pulsos_plot()
+        self.plot_perfil.setXRange(0, self.xmax_vista, padding=0)
+        self.plot_perfil.setYRange(0, max(pico, 1.0) * 1.25, padding=0)
+        self.posicion_vista = tuple(self.posicion_pasos)
+
+    def iniciar_grabacion(self):
+        """Borra la grabación anterior; los datos nuevos llegan crudos del firmware."""
+        self.historial_t.clear()
+        for serie in (self.historial_ang, self.historial_vel, self.historial_rpm,
+                      self.historial_pps, self.historial_periodo, self.historial_dir):
+            for d in serie:
+                d.clear()
+        self.pos_raw_previa = [None] * N
+        self.velocidad = [0.0] * N
+        self.pps = [0.0] * N
+        self.rpm_motor = [0.0] * N
+        self.rpm_salida = [0.0] * N
+        self.grabando = True
+        self.graficas_pendientes = True
+        for tarjeta in self.tarjetas:
+            tarjeta.limpiar_real()
+        if self.worker is not None:
+            self.worker.sondeo = False
+
+    def finalizar_grabacion(self):
+        self.grabando = False
+        self.graficas_pendientes = True
+        self.velocidad = [0.0] * N
+        self.pps = [0.0] * N
+        self.rpm_motor = [0.0] * N
+        self.rpm_salida = [0.0] * N
+        self.angulo_anterior = [None] * N
+        self.instante_anterior = [None] * N
+        if self.worker is not None:
+            self.worker.sondeo = True
+
+    def detener(self):
+        self.jog_dirs = (0,) * N
+        self.jog_bloqueado = True
+        self.jog_epoch += 1
+        self.enviar("STOP")
+        # El firmware frena con rampa y responde "STOP" al terminar; si no llega, se cierra igual.
+        QTimer.singleShot(8000, lambda: self.grabando and self.finalizar_grabacion())
+
+    # ---------------- mando ----------------
+
+    def jog_parar(self):
+        """Frena con rampa si había un movimiento del mando en curso."""
+        if not any(self.jog_dirs):
+            return
+        self.jog_dirs = (0,) * N
+        self.jog_epoch += 1
+        epoca = self.jog_epoch
+        self.enviar("STOP")
+        # Si la respuesta STOP no llega, se cierra la grabación (salvo que haya otro jog nuevo).
+        QTimer.singleShot(8000, lambda: epoca == self.jog_epoch and self.grabando
+                          and self.finalizar_grabacion())
+
+    def actualizar_mando(self):
+        if not self.mando.disponible or not self.check_mando.isChecked():
+            return
+        ahora = time.monotonic()
+        if not self.mando_presente and ahora < self.mando_proximo_sondeo:
+            return
+
+        lectura = self.mando.leer()
+        if lectura is None:
+            if self.mando_presente:
+                self.jog_parar()                 # se desconectó el mando: frena
+                self.etiqueta_mando.setText("Mando: desconectado")
+            elif self.etiqueta_mando.text() == "Mando: buscando...":
+                pass
+            self.mando_presente = False
+            self.mando_proximo_sondeo = ahora + 1.0   # sondeo lento si no hay mando
+            return
+        if not self.mando_presente:
+            self.mando_presente = True
+            self.etiqueta_mando.setText(f"Mando: conectado ({self.mando.tipo})")
+
+        ejes, botones = lectura
+
+        # B = STOP (por flanco). El stick se ignora hasta volver al centro.
+        b_actual = bool(botones & BOTON_STOP_MANDO)
+        if b_actual and not self.mando_b_previo:
+            self.detener()
+        self.mando_b_previo = b_actual
+
+        nuevas = tuple(direccion_con_histeresis(self.jog_dirs[i], ejes[i] * INVERTIR_MANDO[i])
+                       for i in range(N))
+        if self.jog_bloqueado:
+            if any(nuevas):
+                return
+            self.jog_bloqueado = False
+        if nuevas == self.jog_dirs or ahora - self.jog_ultimo_cmd < JOG_INTERVALO_MIN_S:
+            return
+        self.aplicar_jog(nuevas, ahora)
+
+    def aplicar_jog(self, nuevas, ahora):
+        conectado = self.worker is not None and self.worker.isRunning()
+        if not conectado:
+            self.mensaje.setText("Mando: conecta primero el puerto serial.")
+            return
+        self.jog_ultimo_cmd = ahora
+
+        if not any(nuevas):
+            self.jog_parar()
+            return
+
+        # Si se parte del reposo se envían las rampas de pantalla; en pleno movimiento no se tocan.
+        if not self.grabando:
+            for motor in range(N):
+                self.aplicar_rampa(motor)
+        # Ejes activos: objetivo lejano en su sentido. Resto: se quedan donde están.
+        objetivos = []
+        for i in range(N):
+            if nuevas[i]:
+                lejano = self.angulo[i] + nuevas[i] * JOG_RECORRIDO
+                objetivos.append(max(-99000.0, min(99000.0, lejano)))
+            else:
+                objetivos.append(self.angulo[i])
+        self.jog_dirs = nuevas
+        self.jog_epoch += 1
+        self.jog_usado = True
+        self.objetivo = list(objetivos)
+        self.vista_congelada = True
+        self.iniciar_grabacion()
+        self.enviar("MOVE " + " ".join(f"{a:.4f}" for a in objetivos))
+
+    def sincronizar_objetivos(self, angulos):
+        """Tras un jog, los campos «Objetivo» pasan a la posición final real."""
+        for spin, a in zip(self.entrada_objetivo, angulos):
+            spin.blockSignals(True)
+            spin.setValue(a)
+            spin.blockSignals(False)
+        self.objetivo = list(angulos)
+        self.vista_congelada = False
+        self.actualizar_vista_previa(forzar=True)
+
+    def actualizar_equivalencia(self, motor):
+        minima, maxima, acel = (spin.value() for spin in self.entradas_rampa[motor])
+        texto = f"{maxima * PPS_POR_RPM[motor]:,.0f} pps · {maxima / REDUCCION[motor]:.1f} rpm"
+        etiqueta = self.etiquetas_rampa[motor]
+        if maxima > RPM_RECOMENDADO_MAX[motor]:
+            texto = "⚠ " + texto
+            etiqueta.setStyleSheet(f"color:{NARANJA};")
+            etiqueta.setToolTip("Por encima de este valor el motor pierde par y/o la Mega no genera los pulsos.")
+        else:
+            etiqueta.setStyleSheet(f"color:{SECUNDARIO};")
+            etiqueta.setToolTip("")
+        etiqueta.setText(texto)
+
+    def aplicar_rampa(self, motor):
+        minima, maxima, acel = (spin.value() for spin in self.entradas_rampa[motor])
+        if minima > maxima:
+            minima = maxima
+            self.entradas_rampa[motor][0].setValue(minima)
+        self.rampa[motor] = [minima, maxima, acel]
+        self.guardar_rampas()
+        # El firmware trabaja en micropasos/s: se convierte desde rpm del rotor.
+        self.enviar(f"RAMP {NOMBRES[motor]} {minima * PPS_POR_RPM[motor]:.0f} "
+                    f"{maxima * PPS_POR_RPM[motor]:.0f} {acel * PPS_POR_RPM[motor]:.0f}")
+
+    def poner_cero(self):
+        self.enviar("ZERO")
+        self.objetivo = [0.0] * N
+        for spin in self.entrada_objetivo:
+            spin.setValue(0.0)
+        self.vista_congelada = False
+        self.actualizar_vista_previa(forzar=True)
+
+    def procesar_linea(self, linea):
+        partes = linea.split()
+        if not partes:
+            return
+        try:
+            clave = partes[0].upper()
+            if clave == "T" and len(partes) >= 2 + 2 * N:
+                if self.grabando:
+                    valores = [int(p) for p in partes[1:2 + 2 * N]]
+                    self.procesar_telemetria(valores[0], valores[1:1 + N], valores[1 + N:])
+            elif clave in ("DONE", "STOP") and len(partes) >= 1 + N:
+                if clave == "STOP" and any(self.jog_dirs):
+                    return      # respuesta tardía de un STOP anterior: ya hay otro jog en curso
+                angulos_fin = [float(p) for p in partes[1:1 + N]]
+                self.actualizar_medidas(angulos_fin)
+                self.finalizar_grabacion()
+                if self.jog_usado and not any(self.jog_dirs):
+                    self.jog_usado = False
+                    self.sincronizar_objetivos(angulos_fin)
+                detalle = " · ".join(f"{n} {a}°" for n, a in zip(NOMBRES, partes[1:1 + N]))
+                titulo = "Movimiento completado" if clave == "DONE" else "Movimiento detenido"
+                self.mensaje.setText(f"{titulo} · {detalle}")
+            elif clave == "ERR":
+                self.mensaje.setText("Firmware: " + linea)
+            elif len(partes) >= N and not self.grabando:
+                self.actualizar_medidas([float(p) for p in partes[:N]])     # STATUS
+        except ValueError:
+            # Ignora mensajes de inicio u otras líneas que no sean numéricas.
+            pass
+
+    def procesar_telemetria(self, t_us, pos, periodo):
+        """Dato crudo del firmware: tiempo del microcontrolador, pasos contados y
+        microsegundos reales entre los dos últimos pasos. No depende del reloj ni
+        de la frecuencia de refresco de esta interfaz."""
+        for i in range(N):
+            previa = self.pos_raw_previa[i]
+            if previa is not None and pos[i] != previa:
+                self.direccion[i] = 1 if pos[i] > previa else -1
+            elif previa is None:
+                destino = self.objetivo[i] * PASOS_POR_GRADO[i]
+                self.direccion[i] = 1 if destino >= pos[i] else -1
+            self.pos_raw_previa[i] = pos[i]
+
+            pps = 1_000_000.0 / periodo[i] if periodo[i] > 0 else 0.0
+            self.pps[i] = pps
+            self.angulo[i] = pos[i] / PASOS_POR_GRADO[i]
+            self.posicion_pasos[i] = pos[i]
+            self.velocidad[i] = self.direccion[i] * pps / PASOS_POR_GRADO[i]
+            self.rpm_motor[i] = pps * 60.0 / PASOS_POR_REVOLUCION[i]
+            self.rpm_salida[i] = self.rpm_motor[i] / REDUCCION[i]
+
+        self.t_telemetria = time.monotonic()
+        self.historial_t.append(t_us / 1_000_000.0)
+        for i in range(N):
+            self.historial_ang[i].append(self.angulo[i])
+            self.historial_vel[i].append(self.velocidad[i])
+            self.historial_rpm[i].append(self.rpm_motor[i])
+            self.historial_pps[i].append(self.pps[i])
+            self.historial_periodo[i].append(periodo[i])
+            self.historial_dir[i].append(1 if self.direccion[i] > 0 else 0)
+        self.graficas_pendientes = True
+
+    def actualizar_medidas(self, nuevos):
+        ahora = time.monotonic()
+        for i in range(N):
+            anterior = self.angulo_anterior[i]
+            instante = self.instante_anterior[i]
+            medir = True
+            if anterior is not None and instante is not None:
+                dt = ahora - instante
+                if dt < 0.02:
+                    # Muestras casi simultáneas (p. ej. DONE junto a un STATUS):
+                    # dividir por un dt minúsculo daría picos falsos de velocidad.
+                    medir = False
+                else:
+                    medida = (nuevos[i] - anterior) / dt
+                    alpha = min(1.0, dt / 0.10)
+                    self.velocidad[i] += alpha * (medida - self.velocidad[i])
+            self.angulo[i] = nuevos[i]
+            if medir:
+                self.angulo_anterior[i] = nuevos[i]
+                self.instante_anterior[i] = ahora
+            self.posicion_pasos[i] = round(nuevos[i] * PASOS_POR_GRADO[i])
+            self.pps[i] = abs(self.velocidad[i]) * PASOS_POR_GRADO[i]
+            self.rpm_motor[i] = self.pps[i] * 60.0 / PASOS_POR_REVOLUCION[i]
+            self.rpm_salida[i] = self.rpm_motor[i] / REDUCCION[i]
+            if abs(self.velocidad[i]) > 0.01:
+                self.direccion[i] = 1 if self.velocidad[i] > 0 else -1
+            elif abs(self.objetivo[i] - self.angulo[i]) > 0.01:
+                self.direccion[i] = 1 if self.objetivo[i] > self.angulo[i] else -1
+
+    def actualizar_pantalla(self):
+        if (not self.vista_congelada and not self.grabando
+                and tuple(self.posicion_pasos) != self.posicion_vista):
+            self.actualizar_vista_previa(forzar=True)    # cambió la posición de partida
+        for i in range(N):
+            tarjeta = self.tarjetas[i]
+            error = self.objetivo[i] - self.angulo[i]
+            tarjeta.set_value("Ángulo", self.angulo[i])
+            tarjeta.set_value("Objetivo", self.objetivo[i])
+            tarjeta.set_value("Error", error)
+            tarjeta.set_value("Velocidad", self.velocidad[i])
+            tarjeta.set_value("Frecuencia STEP", self.pps[i], 1)
+            tarjeta.set_value("RPM motor", self.rpm_motor[i])
+            tarjeta.set_value("RPM salida", self.rpm_salida[i])
+            tarjeta.set_value("Posición", self.posicion_pasos[i], 0)
+            visto = self.angulo[i]
+            if self.grabando and self.t_telemetria and abs(self.velocidad[i]) > 0:
+                visto += self.velocidad[i] * min(time.monotonic() - self.t_telemetria, 0.05)
+                tope = self.objetivo[i]
+                visto = min(visto, tope) if self.velocidad[i] > 0 else max(visto, tope)
+            tarjeta.nema.actualizar(visto, self.rpm_motor[i])
+
+    def actualizar_graficas(self):
+        if not self.graficas_pendientes or not self.historial_t:
+            return
+        self.graficas_pendientes = False
+        t = np.asarray(self.historial_t)
+        x_max = max(float(t[-1]), 1.0)
+
+        # Curva medida sobre el perfil previsto de cada motor.
+        if x_max > self.xmax_vista:
+            self.xmax_vista = x_max * 1.05
+            self.plot_perfil.setXRange(0, self.xmax_vista, padding=0)
+        for i, tarjeta in enumerate(self.tarjetas):
+            tarjeta.mostrar_real(t, np.abs(np.asarray(self.historial_rpm[i])))
+        pico_real = max(float(np.max(np.abs(np.asarray(self.historial_rpm[i])))) for i in range(N))
+        self.plot_perfil.setYRange(0, max(self.pico_plan, pico_real) * 1.2, padding=0)
+
+        for plot, series in ((self.plot_ang, self.historial_ang),
+                             (self.plot_vel, self.historial_vel)):
+            if not plot.isVisible():
+                continue
+            curvas = plot.listDataItems()
+            for i in range(N):
+                curvas[i].setData(t, np.asarray(series[i]), skipFiniteCheck=True)
+            plot.setXRange(0.0, x_max, padding=0.02)
+
+        if self.plot_rpm.isVisible():
+            curvas = self.plot_rpm.listDataItems()
+            for i in range(N):
+                rotor = np.abs(np.asarray(self.historial_rpm[i]))
+                curvas[i].setData(t, rotor, skipFiniteCheck=True)
+                curvas[i + N].setData(t, rotor / REDUCCION[i], skipFiniteCheck=True)
+            self.plot_rpm.setXRange(0.0, x_max, padding=0.02)
+
+    def actualizar_pulsos_plot(self):
+        """Dibuja los pulsos STEP estimados (instantes calculados desde el perfil previsto)
+        solo en la ventana visible. Con zoom se ven pulsos individuales; si hay demasiados
+        en pantalla se muestra la envolvente de actividad. DIR: 1 = +DIR, 0 = −DIR."""
+        x0, x1 = self.plot_pulsos.getViewBox().viewRange()[0]
+        partes = [f"{x0:.4g}–{x1:.4g} s ({(x1 - x0) * 1000:.1f} ms)"]
+        denso = False
+        for i, nombre in enumerate(NOMBRES):
+            base_step = self.fila_y[f"{nombre} STEP"]
+            base_dir = self.fila_y[f"{nombre} DIR"]
+            t = self.pulsos_t[i]
+            lo = max(int(np.searchsorted(t, x0)) - 1, 0)
+            hi = min(int(np.searchsorted(t, x1)) + 1, t.size)
+            seg = t[lo:hi]
+            visibles = int(np.count_nonzero((seg >= x0) & (seg <= x1)))
+            partes.append(f"{nombre} {visibles}/{t.size} pasos")
+
+            if 0 < visibles <= MAX_PULSOS_VISTA and seg.size >= 1:
+                per = np.diff(t)
+                per = np.append(per, per[-1]) if per.size else np.array([1e-3])
+                ancho = per[lo:hi] / 2.0
+                xs = np.stack([seg, seg, seg + ancho, seg + ancho], axis=1).ravel()
+                ys = np.tile([base_step, base_step + 1, base_step + 1, base_step], seg.size)
+                self.curvas_pulsos[i].setData(xs, ys)
+                self.bandas_pulsos[i].setData([], [])
+            elif visibles > MAX_PULSOS_VISTA:
+                denso = True
+                self.curvas_pulsos[i].setData([], [])
+                self.bandas_pulsos[i].setData([seg[0], seg[-1]], [base_step + 1, base_step + 1])
+            else:
+                self.curvas_pulsos[i].setData([], [])
+                self.bandas_pulsos[i].setData([], [])
+
+            # DIR: nivel constante durante el movimiento estimado (0 o 1 sobre su fila).
+            if t.size:
+                self.curvas_dir[i].setData([0.0, float(t[-1])],
+                                           [base_dir + self.pulsos_dir[i]] * 2)
+            else:
+                self.curvas_dir[i].setData([], [])
+        if denso:
+            partes.append("acerca para ver pulsos")
+        self.plot_pulsos.setTitle("Pulsos STEP/DIR estimados · " + " · ".join(partes),
+                                  color=TEXTO, size="9pt")
+
+    def closeEvent(self, event):
+        self.guardar_rampas()
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.detener = True
+            self.worker.wait(1200)
+        event.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("Brazo robotico")
+    ventana = BrazoRobotico()
+    ventana.showMaximized()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
