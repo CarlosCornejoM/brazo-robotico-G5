@@ -99,4 +99,3 @@ La consola documenta estos comandos:
 
 - `config_brazo.py` es la fuente común de configuración para las aplicaciones Python.
 - Mantén sincronizados los parámetros mecánicos de `config_brazo.py` y `control_velocidad.h`.
-- No se incluye una licencia de distribución; añade una cuando definas los términos de uso del proyecto.
